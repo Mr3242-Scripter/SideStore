@@ -8,6 +8,7 @@
 //
 
 import Foundation
+import CryptoKit
 import SideSign
 
 enum AnisetteProvider {
@@ -87,6 +88,31 @@ enum AnisetteProvider {
 
     /// A sign-in got through: the next fresh identity starts with the serial again.
     static func resetProvisioningSerialRefusals() {
+        provisioningSerialRefusals = 0
+    }
+
+    /// Apple refused this identity (-29004): it never changes its mind about
+    /// one, so the next attempt must be a genuinely new identity, as in
+    /// SideInstaller (`AnisetteState::new` = a new random keychain
+    /// identifier, hence a new device ID and local user ID). Purging adi.pb
+    /// alone re-provisioned under the same identifier/device ID/LU, and
+    /// Apple kept refusing it. A hand-set custom device ID / LU / serial in
+    /// User Customizations still wins over the rotated values.
+    static func rotateFreshIdentity() {
+        AnisetteConfigManager.shared.anisetteAdiBlob = nil
+        AnisetteConfigManager.shared.anisetteIdentifier = UUID().uuidString
+        identitySerialNumber = nil
+        UserDefaults.standard.removeObject(forKey: "SideSign.anisetteAdiBlob")
+        AnisetteDataManager.shared.clearCache()
+        debugLog("[AnisetteProvider] Rotated anisette identifier for a fresh identity")
+    }
+
+    /// Reset adi.pb / sign-out without keeping anisette data: forget which
+    /// serial the old identity was made with and any serial refusals, so
+    /// the next identity starts with the provisioning serial again
+    /// (SideInstaller's refusal count is per sign-in, never permanent).
+    static func forgetProvisionedIdentity() {
+        identitySerialNumber = nil
         provisioningSerialRefusals = 0
     }
 
@@ -380,6 +406,13 @@ enum AnisetteProvider {
         // `provisioningSerialTries` times, then without; an EXISTING identity
         // keeps the serial it was made with (nil/"" = made without, unchanged,
         // so nobody is signed out by this fix).
+        // "0" is AnisetteKit's default serial and what server-header imports
+        // store as a customization: it means no serial, not a hand-set one.
+        // Treating it as hand-set made every new identity without a serial.
+        if let custom = headers.serialNumber?.trimmingCharacters(in: .whitespacesAndNewlines),
+           custom.isEmpty || custom == "0" {
+            headers.serialNumber = nil
+        }
         var newIdentitySerial: String? = nil
         if (headers.serialNumber ?? "").isEmpty {
             if existingBlob == nil {
@@ -393,6 +426,18 @@ enum AnisetteProvider {
                 headers.serialNumber = madeWith
             }
         }
+        // SideInstaller local user ID: SHA-256 of the identity identifier,
+        // so a rotated identity is new in LU too (AnisetteKit's default LU
+        // is one constant for everybody). Only for identities this code
+        // provisions (new, or made with a recorded serial); a pre-fix
+        // identity keeps the LU it has always signed in with, and a
+        // hand-set custom LU always wins.
+        if (headers.localUserID ?? "").isEmpty,
+           existingBlob == nil || identitySerialNumber != nil {
+            let digest = SHA256.hash(data: withUnsafeBytes(of: identifier.uuid) { Data($0) })
+            headers.localUserID = digest.map { String(format: "%02x", $0) }.joined()
+        }
+        debugLog("[AnisetteProvider] Identity: existing=\(existingBlob != nil) serial=\(headers.serialNumber ?? "none") refusals=\(provisioningSerialRefusals)/\(provisioningSerialTries) device=\(identifier.uuidString.prefix(8))")
         if !resolved.clientInfo.isEmpty {
             headers.clientInfo = resolved.clientInfo
         }
