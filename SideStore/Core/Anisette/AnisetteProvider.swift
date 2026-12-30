@@ -37,6 +37,59 @@ enum AnisetteProvider {
     /// SideInstaller `AnisetteServer.fallback`
     static let fallbackServerURL = "https://new.ani.sidestore.io"
 
+    // MARK: - SideInstaller provisioning serial (-29004 fix, 2026-12-28)
+
+    /// Serial new anisette identities are made with (SideInstaller
+    /// `PROVISIONING_SERIAL`, isideload). Since December 2026 Apple refuses
+    /// most identities made without one at the first sign-in request
+    /// (-29004): measured 30/30 accepted with it, 4/105 without, so sign-in
+    /// takes seconds instead of minutes of refused identities. It is no real
+    /// Mac's serial (4th of 12 characters is always a letter there).
+    /// AnisetteKit puts `headers.serialNumber` on both provisioning requests
+    /// (midStart/midFinishProvisioning) and on the returned headers, and
+    /// SideSign sends it at sign-in, so the identity signs in with the
+    /// serial it was made with.
+    static let provisioningSerialNumber = "C02000000000"
+
+    /// How many identities made with `provisioningSerialNumber` Apple may
+    /// refuse in one sign-in before new ones are made without it
+    /// (SideInstaller `SERIAL_TRIES`): every sideloader sends the same
+    /// number, so Apple can stop taking it.
+    static let provisioningSerialTries = 2
+
+    private static let identitySerialKey = "AnisetteProvisioning.identitySerialNumber"
+    private static let serialRefusalsKey = "AnisetteProvisioning.serialRefusals"
+
+    /// Serial the stored adi.pb identity was made with: nil for an identity
+    /// from before this fix (made without, kept as-is so nobody has to sign
+    /// in again), "" for one deliberately made without after refusals.
+    static var identitySerialNumber: String? {
+        get { UserDefaults.standard.string(forKey: identitySerialKey) }
+        set {
+            if let newValue {
+                UserDefaults.standard.set(newValue, forKey: identitySerialKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: identitySerialKey)
+            }
+        }
+    }
+
+    static var provisioningSerialRefusals: Int {
+        get { UserDefaults.standard.integer(forKey: serialRefusalsKey) }
+        set { UserDefaults.standard.set(newValue, forKey: serialRefusalsKey) }
+    }
+
+    /// Apple refused (-29004) an identity made with the provisioning serial.
+    static func recordProvisioningSerialRefusal() {
+        provisioningSerialRefusals += 1
+        debugLog("[AnisetteProvider] Provisioning-serial identity refused (-29004), refusals=\(provisioningSerialRefusals)/\(provisioningSerialTries)")
+    }
+
+    /// A sign-in got through: the next fresh identity starts with the serial again.
+    static func resetProvisioningSerialRefusals() {
+        provisioningSerialRefusals = 0
+    }
+
     /// SideInstaller Auto default (Engine.anisetteAuto defaults to true)
     static var isAutoEnabled: Bool {
         if UserDefaults.standard.object(forKey: "anisetteServerAuto") == nil {
@@ -321,6 +374,25 @@ enum AnisetteProvider {
         let existingBlob = AnisetteConfigManager.shared.anisetteAdiBlob.flatMap { Data(base64Encoded: $0) }
         let identifier = await AnisetteConfigManager.shared.resolveDeviceIdentifier()
         var headers = await AnisetteConfigManager.shared.makeRequestHeaders()
+        // SideInstaller provisioning serial: a hand-set custom serial always
+        // wins. Otherwise a NEW identity (no stored adi.pb) is made with the
+        // provisioning serial until Apple has refused it
+        // `provisioningSerialTries` times, then without; an EXISTING identity
+        // keeps the serial it was made with (nil/"" = made without, unchanged,
+        // so nobody is signed out by this fix).
+        var newIdentitySerial: String? = nil
+        if (headers.serialNumber ?? "").isEmpty {
+            if existingBlob == nil {
+                if provisioningSerialRefusals < provisioningSerialTries {
+                    headers.serialNumber = provisioningSerialNumber
+                    newIdentitySerial = provisioningSerialNumber
+                } else {
+                    newIdentitySerial = ""
+                }
+            } else if let madeWith = identitySerialNumber, !madeWith.isEmpty {
+                headers.serialNumber = madeWith
+            }
+        }
         if !resolved.clientInfo.isEmpty {
             headers.clientInfo = resolved.clientInfo
         }
@@ -377,6 +449,12 @@ enum AnisetteProvider {
         if let freshBlob = newAdiBlob {
             let b64 = freshBlob.base64EncodedString()
             AnisetteConfigManager.shared.anisetteAdiBlob = b64
+            // Remember which serial this identity was made with, so every
+            // later sign-in sends the same one. A hand-set custom serial is
+            // already persisted as a customization, not recorded here.
+            if let newIdentitySerial {
+                identitySerialNumber = newIdentitySerial
+            }
             // SideSign post-SMS OTP refresh needs same adi.pb (SideInstaller get_headers)
             UserDefaults.standard.set(b64, forKey: "SideSign.anisetteAdiBlob")
         }
@@ -389,6 +467,9 @@ enum AnisetteProvider {
         var data = anisetteData
         data.clientInfo = resolved.clientInfo
         data.userAgent = resolved.userAgent
+        if let serial = headers.serialNumber, !serial.isEmpty {
+            data.serialNumber = serial
+        }
         return data
     }
 }
