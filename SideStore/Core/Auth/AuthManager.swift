@@ -80,6 +80,9 @@ public final class AuthManager: @unchecked Sendable {
 
         debugLog("[AuthManager] Clearing sign-in info from keychain.")
         Keychain.shared.clearSignInInfo(keepAnisetteData: keepAnisetteData)
+        if !keepAnisetteData {
+            AnisetteProvider.forgetProvisionedIdentity()
+        }
         debugLog("[AuthManager] Cleared sign-in info from keychain.")
 
         if !keepAnisetteHeaders {
