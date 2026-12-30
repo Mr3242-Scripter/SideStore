@@ -176,6 +176,11 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
         // are made without it. Up to 20 identities per sign-in, as
         // SideInstaller. The 2FA method picker only appears once init
         // passes, so retrying here never re-opens it.
+        // SideInstaller's serial-refusal count lives in the provider for
+        // one sign-in only. Persisting it across sign-ins deadlocked:
+        // after 2 refusals every later identity was made without a serial
+        // until a sign-in succeeded, which without a serial rarely does.
+        AnisetteProvider.resetProvisioningSerialRefusals()
         var identityAttempts = 0
         var account: ALTAccount
         var session: ALTAppleAPISession
@@ -208,10 +213,11 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
                 if attemptedSerial == AnisetteProvider.provisioningSerialNumber {
                     AnisetteProvider.recordProvisioningSerialRefusal()
                 }
-                self.debugLog("[SignInOperation] Apple refused anisette identity (-29004) — purging adi.pb, provisioning a fresh identity (attempt \(identityAttempts + 1)/20)")
-                AnisetteConfigManager.shared.anisetteAdiBlob = nil
-                UserDefaults.standard.removeObject(forKey: "SideSign.anisetteAdiBlob")
-                AnisetteDataManager.shared.clearCache()
+                self.debugLog("[SignInOperation] Apple refused anisette identity (-29004) — rotating to a fresh identity (attempt \(identityAttempts + 1)/20)")
+                // New identifier/device ID/LU, not just a purged adi.pb:
+                // re-provisioning under the same identifier kept the
+                // refusal (SideInstaller makes a whole new state).
+                AnisetteProvider.rotateFreshIdentity()
             }
         }
         
