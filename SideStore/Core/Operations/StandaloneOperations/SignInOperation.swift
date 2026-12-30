@@ -140,7 +140,8 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
                 // SideInstaller / PR#1660: purge Mac/desynced adi.pb on auth failures so next
                 // attempt provisions a fresh Windows identity matching client-info.
                 let errorString = "\(error)".lowercased()
-                if errorString.contains("-80045")
+                if errorString.contains("-29004")
+                    || errorString.contains("-80045")
                     || errorString.contains("-45061")
                     || errorString.contains("-22421")
                     || errorString.contains("-90010")
@@ -163,12 +164,27 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
 
         SideSignConfigManager.shared.applyConfigToDeveloperPortal()
         
-        let anisetteData = try await self.getAnisetteData()
         let handler = self.signInHandler
         
         let xcodeVersion = await AnisetteConfigManager.shared.resolvedXcodeVersion()
 
-        let (account, session) = try await AuthManager.shared.signIn(
+        // SideInstaller: -29004 is Apple refusing the anisette identity
+        // itself, before the password is checked, and it never changes its
+        // mind about one — another identity is the only way on. New
+        // identities are made with the provisioning serial (first ones
+        // taken, sign-in in seconds); after 2 refusals of those, the rest
+        // are made without it. Up to 20 identities per sign-in, as
+        // SideInstaller. The 2FA method picker only appears once init
+        // passes, so retrying here never re-opens it.
+        var identityAttempts = 0
+        var account: ALTAccount
+        var session: ALTAppleAPISession
+        while true {
+            var attemptedSerial: String? = nil
+            do {
+                let anisetteData = try await self.getAnisetteData()
+                attemptedSerial = anisetteData.serialNumber
+                (account, session) = try await AuthManager.shared.signIn(
             appleID: appleID,
             password: password,
             anisetteData: anisetteData,
@@ -179,8 +195,27 @@ final class SignInOperation: BaseStandaloneOperation<StandaloneOperationContext,
             verificationHandler: { request in
                 try await handler.verificationCode(for: request)
             }
-        )
+                )
+                break
+            } catch {
+                let message = "\(error)".lowercased()
+                let identityRefused = message.contains("-29004")
+                    || message.contains("environment mismatch")
+                guard identityRefused, identityAttempts < 19, !self.isCancelled else {
+                    throw error
+                }
+                identityAttempts += 1
+                if attemptedSerial == AnisetteProvider.provisioningSerialNumber {
+                    AnisetteProvider.recordProvisioningSerialRefusal()
+                }
+                self.debugLog("[SignInOperation] Apple refused anisette identity (-29004) — purging adi.pb, provisioning a fresh identity (attempt \(identityAttempts + 1)/20)")
+                AnisetteConfigManager.shared.anisetteAdiBlob = nil
+                UserDefaults.standard.removeObject(forKey: "SideSign.anisetteAdiBlob")
+                AnisetteDataManager.shared.clearCache()
+            }
+        }
         
+        AnisetteProvider.resetProvisioningSerialRefusals()
         AuthManager.shared.adsid = session.dsid
         AuthManager.shared.xcodeToken = session.authToken
         AuthManager.shared.currentAppleID = appleID
