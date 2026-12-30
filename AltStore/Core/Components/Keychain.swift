@@ -160,6 +160,10 @@ public class Keychain
 
         if !keepAnisetteData {
             self.adiPb = nil
+            // A reset identity must be genuinely new (new device ID/LU),
+            // as in SideInstaller; keeping the identifier re-provisioned
+            // the same identity Apple had just refused (-29004).
+            self.identifier = nil
             debugLog("[Keychain] Cleared Anisette ADI data (adiPb).")
         } else {
             debugLog("[Keychain] Preserved Anisette ADI data (adiPb).")
